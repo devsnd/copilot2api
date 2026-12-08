@@ -85,7 +85,7 @@ export function createApp(adapter, config) {
 
     if (!request.stream) {
       const content = await runToCompletion(session, request.prompt);
-      return c.json(toChatCompletion(completionMeta(request.model), parseToolCalls(content)));
+      return c.json(toChatCompletion(completionMeta(request.model), parseToolCalls(content, request.tools)));
     }
     return streamCompletion(c, session, request);
   });
@@ -111,7 +111,7 @@ export function createApp(adapter, config) {
 
     if (!request.stream) {
       const content = await runToCompletion(session, request.prompt);
-      return c.json(toMessagesResponse(request.model, parseToolCalls(content)));
+      return c.json(toMessagesResponse(request.model, parseToolCalls(content, request.tools)));
     }
     return streamMessages(c, session, request);
   });
@@ -148,7 +148,7 @@ function parseChatRequest(body) {
     ? body.tools.filter((t) => t?.type === "function" && t.function?.name).map((t) => t.function)
     : [];
   const { system, prompt } = renderChat(messages, tools);
-  return { model, stream: Boolean(stream), system, prompt };
+  return { model, stream: Boolean(stream), system, prompt, tools };
 }
 
 /**
@@ -191,9 +191,9 @@ function driveSession(session, prompt, stream, { onDelta, onIdle, onFailure }) {
   });
 }
 
-function streamCompletion(c, session, { model, prompt }) {
+function streamCompletion(c, session, { model, prompt, tools }) {
   const meta = completionMeta(model);
-  const parser = new ToolCallParser();
+  const parser = new ToolCallParser(tools);
 
   return streamSSE(c, async (stream) => {
     const send = (payload) => stream.writeSSE({ data: JSON.stringify(payload) });
@@ -217,9 +217,9 @@ function streamCompletion(c, session, { model, prompt }) {
   });
 }
 
-function streamMessages(c, session, { model, prompt }) {
+function streamMessages(c, session, { model, prompt, tools }) {
   const state = new MessagesStream(model);
-  const parser = new ToolCallParser();
+  const parser = new ToolCallParser(tools);
 
   return streamSSE(c, async (stream) => {
     const write = ({ event, data }) => stream.writeSSE({ event, data: JSON.stringify(data) });

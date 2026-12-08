@@ -28,6 +28,7 @@ Options:
 
 Configuration precedence: CLI flags > environment > config file > defaults.
 Environment variables: COPILOT2API_MODE, COPILOT2API_PORT, COPILOT2API_HOST, COPILOT2API_API_KEY.
+COPILOT2API_COPILOT_PATH overrides the Copilot CLI executable used by login/logout.
 Config file format: JSON with { "mode", "port", "host", "apiKey", "modelMap", "m365" }.
 
 Authentication:
@@ -113,11 +114,27 @@ async function startServer(config) {
 
 /** Delegate auth commands to the Copilot CLI bundled with the SDK. */
 async function runCopilotCli(args) {
-  const { spawn } = await import("node:child_process");
+  const { spawn, execFileSync } = await import("node:child_process");
   const require = createRequire(import.meta.url);
-  const cliBin = require.resolve("@github/copilot/npm-loader.js");
+  let command = process.env.COPILOT2API_COPILOT_PATH;
+  let commandArgs = args;
+  if (!command) {
+    try {
+      commandArgs = [require.resolve("@github/copilot/npm-loader.js"), ...args];
+      command = process.execPath;
+    } catch {
+      // Bundled CLI not resolvable; fall back to a `copilot` on PATH.
+      try {
+        command = execFileSync("which", ["copilot"], { encoding: "utf8" }).trim();
+      } catch {
+        throw new Error(
+          "Copilot CLI not found (set COPILOT2API_COPILOT_PATH, install @github/copilot, or put 'copilot' on PATH).",
+        );
+      }
+    }
+  }
   await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cliBin, ...args], { stdio: "inherit" });
+    const child = spawn(command, commandArgs, { stdio: "inherit" });
     child.on("exit", (code) => (code === 0 ? resolve() : process.exit(code ?? 1)));
     child.on("error", reject);
   });

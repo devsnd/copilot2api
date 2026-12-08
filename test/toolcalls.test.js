@@ -114,6 +114,26 @@ describe("ToolCallParser", () => {
     assert.deepEqual(calls, []);
   });
 
+  it("parses Claude's native XML format, typed by the tool schema", () => {
+    const xml =
+      'ok <function_calls>\n<invoke name="bash">\n<parameter name="command">ls 2>&1 | head</parameter>\n' +
+      '<parameter name="timeout">30</parameter>\n<parameter name="note">{"a":1}</parameter>\n</invoke>\n</function_calls>';
+    const tools = [{ name: "bash", parameters: { properties: { command: { type: "string" }, note: { type: "string" } } } }];
+    for (const size of [1, 5, xml.length]) {
+      const chunks = [];
+      for (let i = 0; i < xml.length; i += size) chunks.push(xml.slice(i, i + size));
+      const parser = new ToolCallParser(tools);
+      const text = [];
+      const calls = [];
+      for (const c of chunks) parser.feed(c, (t) => text.push(t), (...a) => calls.push(a));
+      parser.flush((t) => text.push(t), (...a) => calls.push(a));
+      assert.equal(text.join("").trim(), "ok", `chunk size ${size}`);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0][2], "bash");
+      assert.deepEqual(JSON.parse(calls[0][3]), { command: "ls 2>&1 | head", timeout: 30, note: '{"a":1}' });
+    }
+  });
+
   it("defaults null arguments to an empty object", () => {
     const { calls } = run([block("f", "null")]);
     assert.equal(calls[0].args, "{}");

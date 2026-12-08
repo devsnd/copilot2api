@@ -13,6 +13,16 @@ import crypto from "node:crypto";
 export const TOOL_OPEN = "[tool_call]";
 export const TOOL_CLOSE = "[/tool_call]";
 
+// Claude models sometimes ignore the protocol and fall back to their native
+// `<invoke name="x"><parameter name="k">v</parameter></invoke>` format, so
+// that is accepted too; its `<function_calls>` wrapper is dropped.
+const MARKERS = [
+  { open: TOOL_OPEN, close: TOOL_CLOSE, parse: parseJsonCall },
+  { open: '<invoke name="', close: "</invoke>", parse: parseXmlCall },
+  { open: "<function_calls>", close: "", drop: true },
+  { open: "</function_calls>", close: "", drop: true },
+];
+
 /**
  * Render the tool catalogue and calling protocol as system-message text.
  * @param {Array<{name: string, description?: string, parameters?: object}>} tools
@@ -66,12 +76,23 @@ export class ToolCallParser {
   #pending = "";
   #seq = 0;
   #idPrefix = crypto.randomBytes(4).toString("hex");
+  #tools;
   sawToolCall = false;
+
+  /** @param {Array<{name: string, parameters?: object}>} [tools] types XML-format arguments. */
+  constructor(tools = []) {
+    this.#tools = tools;
+  }
 
   feed(text, onText, onToolCall) {
     this.#pending += text;
     for (;;) {
-      const open = this.#pending.indexOf(TOOL_OPEN);
+      let open = -1;
+      let marker;
+      for (const m of MARKERS) {
+        const at = this.#pending.indexOf(m.open);
+        if (at !== -1 && (open === -1 || at < open)) [open, marker] = [at, m];
+      }
       if (open === -1) {
         // No open tag in view. Flush everything except a suffix that could
         // be the beginning of an open tag split across chunks.
@@ -82,19 +103,19 @@ export class ToolCallParser {
         return;
       }
       if (open > 0) onText(this.#pending.slice(0, open));
-      const rest = this.#pending.slice(open + TOOL_OPEN.length);
-      const closeIdx = rest.indexOf(TOOL_CLOSE);
+      const rest = this.#pending.slice(open + marker.open.length);
+      const closeIdx = rest.indexOf(marker.close);
       if (closeIdx === -1) {
         // Incomplete block; wait for more input.
         this.#pending = this.#pending.slice(open);
         return;
       }
       const block = rest.slice(0, closeIdx);
-      if (!this.#handleBlock(block.trim(), onToolCall)) {
+      if (!this.#handleBlock(marker, block.trim(), onToolCall)) {
         // Not a valid tool call — surface the raw block so nothing is lost.
-        onText(TOOL_OPEN + block + TOOL_CLOSE);
+        onText(marker.open + block + marker.close);
       }
-      this.#pending = rest.slice(closeIdx + TOOL_CLOSE.length);
+      this.#pending = rest.slice(closeIdx + marker.close.length);
     }
   }
 
@@ -106,16 +127,17 @@ export class ToolCallParser {
    */
   flush(onText, onToolCall) {
     if (!this.#pending) return;
-    if (this.#pending.startsWith(TOOL_OPEN)) {
-      let inner = this.#pending.slice(TOOL_OPEN.length).trim();
+    const marker = MARKERS.find((m) => this.#pending.startsWith(m.open));
+    if (marker) {
+      let inner = this.#pending.slice(marker.open.length).trim();
       // Tolerate a truncated close tag after the payload.
-      for (let k = TOOL_CLOSE.length - 1; k > 0; k--) {
-        if (inner.endsWith(TOOL_CLOSE.slice(0, k))) {
+      for (let k = marker.close.length - 1; k > 0; k--) {
+        if (inner.endsWith(marker.close.slice(0, k))) {
           inner = inner.slice(0, inner.length - k).trim();
           break;
         }
       }
-      if (this.#handleBlock(inner, onToolCall)) {
+      if (this.#handleBlock(marker, inner, onToolCall)) {
         this.#pending = "";
         return;
       }
@@ -124,25 +146,49 @@ export class ToolCallParser {
     this.#pending = "";
   }
 
-  #handleBlock(jsonText, onToolCall) {
-    let call;
-    try {
-      call = JSON.parse(jsonText);
-    } catch {
-      return false;
-    }
-    if (!call || typeof call.name !== "string" || !call.name) return false;
-    const args = call.arguments == null ? {} : call.arguments;
+  #handleBlock(marker, text, onToolCall) {
+    if (marker.drop) return true;
+    const call = marker.parse(text, this.#tools);
+    if (!call) return false;
     const index = this.#seq++;
-    onToolCall(index, `call_${this.#idPrefix}_${index}`, call.name, JSON.stringify(args));
+    onToolCall(index, `call_${this.#idPrefix}_${index}`, call.name, JSON.stringify(call.arguments));
     this.sawToolCall = true;
     return true;
   }
 }
 
+function parseJsonCall(text) {
+  let call;
+  try {
+    call = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!call || typeof call.name !== "string" || !call.name) return null;
+  return { name: call.name, arguments: call.arguments == null ? {} : call.arguments };
+}
+
+/** `text` is what follows `<invoke name="`: `bash"><parameter name="command">ls</parameter>`. */
+function parseXmlCall(text, tools) {
+  const m = text.match(/^([^"]+)">([\s\S]*)$/);
+  if (!m) return null;
+  const props = tools.find((t) => t.name === m[1])?.parameters?.properties ?? {};
+  const args = {};
+  for (const [, key, raw] of m[2].matchAll(/<parameter name="([^"]+)">([\s\S]*?)<\/parameter>/g)) {
+    // Native format: strings are raw, everything else is JSON.
+    args[key] = raw;
+    if (props[key]?.type !== "string") {
+      try {
+        args[key] = JSON.parse(raw);
+      } catch {}
+    }
+  }
+  return { name: m[1], arguments: args };
+}
+
 /** Split a complete reply into its text and tool calls. */
-export function parseToolCalls(reply) {
-  const parser = new ToolCallParser();
+export function parseToolCalls(reply, tools) {
+  const parser = new ToolCallParser(tools);
   const textParts = [];
   const toolCalls = [];
   const onText = (t) => textParts.push(t);
@@ -158,9 +204,14 @@ export function parseToolCalls(reply) {
  * open tag, so a marker split across chunks isn't leaked as plain text.
  */
 function partialOpenSuffix(s) {
-  const max = Math.min(TOOL_OPEN.length - 1, s.length);
-  for (let k = max; k > 0; k--) {
-    if (s.endsWith(TOOL_OPEN.slice(0, k))) return k;
+  let best = 0;
+  for (const { open } of MARKERS) {
+    for (let k = Math.min(open.length - 1, s.length); k > best; k--) {
+      if (s.endsWith(open.slice(0, k))) {
+        best = k;
+        break;
+      }
+    }
   }
-  return 0;
+  return best;
 }

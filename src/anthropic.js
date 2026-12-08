@@ -40,6 +40,7 @@ export function parseMessagesRequest(body) {
     stream: Boolean(stream),
     system: systemParts.join("\n\n"),
     prompt: renderTranscript(lines),
+    tools: functionTools,
   };
 }
 
