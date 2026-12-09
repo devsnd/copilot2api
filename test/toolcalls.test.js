@@ -134,6 +134,19 @@ describe("ToolCallParser", () => {
     }
   });
 
+  it("repairs unescaped quotes and raw line breaks inside JSON strings", () => {
+    const reply =
+      '[tool_call]{"name":"bash","arguments":{"command":"cd backoffice && bd close av-rcqa --reason \'Unpatched fails with "dest.on is not a\n function". tar 7.x not an option.\' 2>&1 | tail -2; echo "a, b" "x""}}[/tool_call]';
+    const { text, calls } = run([reply]);
+    assert.equal(text, "");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].name, "bash");
+    assert.equal(
+      JSON.parse(calls[0].args).command,
+      'cd backoffice && bd close av-rcqa --reason \'Unpatched fails with "dest.on is not a\n function". tar 7.x not an option.\' 2>&1 | tail -2; echo "a, b" "x"',
+    );
+  });
+
   it("defaults null arguments to an empty object", () => {
     const { calls } = run([block("f", "null")]);
     assert.equal(calls[0].args, "{}");

@@ -162,10 +162,48 @@ function parseJsonCall(text) {
   try {
     call = JSON.parse(text);
   } catch {
-    return null;
+    try {
+      call = JSON.parse(repairJson(text));
+    } catch {
+      return null;
+    }
   }
   if (!call || typeof call.name !== "string" || !call.name) return null;
   return { name: call.name, arguments: call.arguments == null ? {} : call.arguments };
+}
+
+/**
+ * Best-effort fix for JSON that models write by hand: a `"` inside a string
+ * that is not followed by `,` `:` `}` `]` or the end is taken as a literal
+ * quote and escaped (`fails with "dest.on is not a function". tar`), and raw
+ * control characters inside strings (line breaks) are escaped.
+ */
+function repairJson(text) {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (!inString) {
+      if (c === '"') inString = true;
+      out += c;
+    } else if (c === "\\") {
+      out += c + (text[i + 1] ?? "");
+      i++;
+    } else if (c === '"') {
+      const next = text.slice(i + 1).trimStart()[0];
+      if (next === undefined || ",:}]".includes(next)) {
+        inString = false;
+        out += c;
+      } else {
+        out += '\\"';
+      }
+    } else if (c < " ") {
+      out += c === "\n" ? "\\n" : c === "\r" ? "\\r" : c === "\t" ? "\\t" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    } else {
+      out += c;
+    }
+  }
+  return out;
 }
 
 /** `text` is what follows `<invoke name="`: `bash"><parameter name="command">ls</parameter>`. */
