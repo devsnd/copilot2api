@@ -15,7 +15,10 @@ export const TOOL_CLOSE = "[/tool_call]";
 
 // Claude models sometimes ignore the protocol and fall back to their native
 // `<invoke name="x"><parameter name="k">v</parameter></invoke>` format, so
-// that is accepted too; its `<function_calls>` wrapper is dropped.
+// that is accepted too; its `<function_calls>` wrapper is dropped. Models
+// also sometimes use the tool name as the tag, `[bash]{...args}[/bash]` or
+// `<bash><parameter name="k">v</parameter></bash>`; those markers are added
+// per parser for the tools it knows.
 const MARKERS = [
   { open: TOOL_OPEN, close: TOOL_CLOSE, parse: parseJsonCall },
   { open: '<invoke name="', close: "</invoke>", parse: parseXmlCall },
@@ -77,11 +80,30 @@ export class ToolCallParser {
   #seq = 0;
   #idPrefix = crypto.randomBytes(4).toString("hex");
   #tools;
+  #markers;
   sawToolCall = false;
 
-  /** @param {Array<{name: string, parameters?: object}>} [tools] types XML-format arguments. */
+  /**
+   * @param {Array<{name: string, parameters?: object}>} [tools] types XML-format
+   *   arguments and enables `[name]{...}[/name]` and
+   *   `<name><parameter name="k">v</parameter></name>` blocks.
+   */
   constructor(tools = []) {
     this.#tools = tools;
+    const named = tools.filter((t) => t?.name && t.name !== "tool_call");
+    this.#markers = [
+      ...MARKERS,
+      ...named.map((t) => ({
+        open: `[${t.name}]`,
+        close: `[/${t.name}]`,
+        parse: (text) => parseNamedCall(t.name, text),
+      })),
+      ...named.map((t) => ({
+        open: `<${t.name}>`,
+        close: `</${t.name}>`,
+        parse: (text) => parseNamedXmlCall(t, text),
+      })),
+    ];
   }
 
   feed(text, onText, onToolCall) {
@@ -89,14 +111,14 @@ export class ToolCallParser {
     for (;;) {
       let open = -1;
       let marker;
-      for (const m of MARKERS) {
+      for (const m of this.#markers) {
         const at = this.#pending.indexOf(m.open);
         if (at !== -1 && (open === -1 || at < open)) [open, marker] = [at, m];
       }
       if (open === -1) {
         // No open tag in view. Flush everything except a suffix that could
         // be the beginning of an open tag split across chunks.
-        const keep = partialOpenSuffix(this.#pending);
+        const keep = partialOpenSuffix(this.#pending, this.#markers);
         const flush = this.#pending.slice(0, this.#pending.length - keep);
         if (flush) onText(flush);
         this.#pending = this.#pending.slice(this.#pending.length - keep);
@@ -127,7 +149,7 @@ export class ToolCallParser {
    */
   flush(onText, onToolCall) {
     if (!this.#pending) return;
-    const marker = MARKERS.find((m) => this.#pending.startsWith(m.open));
+    const marker = this.#markers.find((m) => this.#pending.startsWith(m.open));
     if (marker) {
       let inner = this.#pending.slice(marker.open.length).trim();
       // Tolerate a truncated close tag after the payload.
@@ -158,18 +180,28 @@ export class ToolCallParser {
 }
 
 function parseJsonCall(text) {
-  let call;
+  const call = parseLooseJson(text);
+  if (!call || typeof call.name !== "string" || !call.name) return null;
+  return { name: call.name, arguments: call.arguments == null ? {} : call.arguments };
+}
+
+/** `[bash]{"command":"ls"}[/bash]`: the block holds the arguments object. */
+function parseNamedCall(name, text) {
+  const args = parseLooseJson(text);
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  return { name, arguments: args };
+}
+
+function parseLooseJson(text) {
   try {
-    call = JSON.parse(text);
+    return JSON.parse(text);
   } catch {
     try {
-      call = JSON.parse(repairJson(text));
+      return JSON.parse(repairJson(text));
     } catch {
       return null;
     }
   }
-  if (!call || typeof call.name !== "string" || !call.name) return null;
-  return { name: call.name, arguments: call.arguments == null ? {} : call.arguments };
 }
 
 /**
@@ -210,9 +242,24 @@ function repairJson(text) {
 function parseXmlCall(text, tools) {
   const m = text.match(/^([^"]+)">([\s\S]*)$/);
   if (!m) return null;
-  const props = tools.find((t) => t.name === m[1])?.parameters?.properties ?? {};
+  return { name: m[1], arguments: parseXmlParams(m[2], tools.find((t) => t.name === m[1])) };
+}
+
+/**
+ * `<bash><parameter name="command">ls</parameter></bash>`: `text` is the body
+ * between the tags, which must hold nothing but parameter elements.
+ */
+function parseNamedXmlCall(tool, text) {
+  if (text.replace(PARAM_RE, "").trim()) return null;
+  return { name: tool.name, arguments: parseXmlParams(text, tool) };
+}
+
+const PARAM_RE = /<parameter name="([^"]+)">([\s\S]*?)<\/parameter>/g;
+
+function parseXmlParams(body, tool) {
+  const props = tool?.parameters?.properties ?? {};
   const args = {};
-  for (const [, key, raw] of m[2].matchAll(/<parameter name="([^"]+)">([\s\S]*?)<\/parameter>/g)) {
+  for (const [, key, raw] of body.matchAll(PARAM_RE)) {
     // Native format: strings are raw, everything else is JSON.
     args[key] = raw;
     if (props[key]?.type !== "string") {
@@ -221,7 +268,7 @@ function parseXmlCall(text, tools) {
       } catch {}
     }
   }
-  return { name: m[1], arguments: args };
+  return args;
 }
 
 /** Split a complete reply into its text and tool calls. */
@@ -241,9 +288,9 @@ export function parseToolCalls(reply, tools) {
  * Length of the longest suffix of `s` that is also a proper prefix of the
  * open tag, so a marker split across chunks isn't leaked as plain text.
  */
-function partialOpenSuffix(s) {
+function partialOpenSuffix(s, markers) {
   let best = 0;
-  for (const { open } of MARKERS) {
+  for (const { open } of markers) {
     for (let k = Math.min(open.length - 1, s.length); k > best; k--) {
       if (s.endsWith(open.slice(0, k))) {
         best = k;

@@ -147,6 +147,62 @@ describe("ToolCallParser", () => {
     );
   });
 
+  it("parses blocks tagged with a known tool's name", () => {
+    const command =
+      'cd /repo && DIR=/tmp/x && mkdir -p $DIR &&\n scripts/alerts.py --severity high critical > DIR/report.txt 2 >DIR/report.err; echo\n' +
+      " report_exit=$?; gh api --paginate /repos/a/b/dependabot/alerts -f state=open\n" +
+      ` --jq '.[] | select(.dependency.manifest_path | startswith("backend/")) | {number, severity:\n .security_advisory.severity}' > DIR/alerts.jsonl; echo apiₑxit =?; head -c 4000 $DIR/report.txt`;
+    const reply = `ok [bash]${JSON.stringify({ command }).replaceAll("\\n", "\n").replaceAll('\\"', '"')}\n[/bash] [other]{}[/other]`;
+    const tools = [{ name: "bash", parameters: { properties: { command: { type: "string" } } } }];
+    for (const size of [1, 4, reply.length]) {
+      const chunks = [];
+      for (let i = 0; i < reply.length; i += size) chunks.push(reply.slice(i, i + size));
+      const parser = new ToolCallParser(tools);
+      const text = [];
+      const calls = [];
+      for (const c of chunks) parser.feed(c, (t) => text.push(t), (...a) => calls.push(a));
+      parser.flush((t) => text.push(t), (...a) => calls.push(a));
+      assert.equal(text.join(""), "ok  [other]{}[/other]", `chunk size ${size}`);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0][2], "bash");
+      assert.deepEqual(JSON.parse(calls[0][3]), { command });
+    }
+  });
+
+  it("salvages an unterminated tool-name block at end of stream", () => {
+    const { toolCalls } = parseToolCalls('[bash]{"command":"ls"}[/ba', [{ name: "bash" }]);
+    assert.equal(toolCalls.length, 1);
+    assert.deepEqual(JSON.parse(toolCalls[0].arguments), { command: "ls" });
+  });
+
+  it("parses XML blocks tagged with a known tool's name", () => {
+    const command =
+      'cd backoffice && grep -n "openapi-zod-client\\|\\"axios\\"\\|generate" package.json; find . -name\n' +
+      " server.api.ts -not -path '*/node_modules/*'; ls src/generated 2>/dev/null; git log --oneline -3 -- src/generated";
+    const reply = `ok <bash>\n <parameter name="command">${command}</parameter>\n </bash> <other></other> <bash>prose</bash>`;
+    const tools = [
+      { name: "bash", parameters: { properties: { command: { type: "string" } } } },
+      { name: "other" },
+    ];
+    for (const size of [1, 4, reply.length]) {
+      const chunks = [];
+      for (let i = 0; i < reply.length; i += size) chunks.push(reply.slice(i, i + size));
+      const parser = new ToolCallParser(tools);
+      const text = [];
+      const calls = [];
+      for (const c of chunks) parser.feed(c, (t) => text.push(t), (...a) => calls.push(a));
+      parser.flush((t) => text.push(t), (...a) => calls.push(a));
+      assert.equal(text.join(""), "ok   <bash>prose</bash>", `chunk size ${size}`);
+      assert.deepEqual(
+        calls.map((c) => [c[2], JSON.parse(c[3])]),
+        [
+          ["bash", { command }],
+          ["other", {}],
+        ],
+      );
+    }
+  });
+
   it("defaults null arguments to an empty object", () => {
     const { calls } = run([block("f", "null")]);
     assert.equal(calls[0].args, "{}");
