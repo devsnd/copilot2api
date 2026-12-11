@@ -1,0 +1,8 @@
+[project]
+name = "copilot2apitray"
+version = "0.4.0"
+description = "System tray supervisor for the copilot2api server"
+requires-python = ">=3.10"
+dependencies = [
+    "pyqt6>=6.12.1",
+]
