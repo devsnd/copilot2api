@@ -69,6 +69,16 @@ curl http://127.0.0.1:4141/v1/chat/completions \
   -d '{"model":"auto","messages":[{"role":"user","content":"Hello, how many r letters are there in strawberry word"}]}'
 ```
 
+### Tray app (Linux, optional)
+
+`bin/copilot2apitray.py` is a PyQt6 system-tray supervisor that starts and stops the server (from a repo checkout, after `npm install`). Its dependencies are managed with [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv run bin/copilot2apitray.py
+```
+
+The tray menu has **Start**, **Stop**, **Start server on launch** and **Shut down and quit**. Settings live in `~/.config/copilot2api/tray.json` (`start_on_launch`, plus `node`: the node binary, recorded from `PATH` on the first terminal launch so that desktop launches find an nvm-installed node). The first run writes an app-menu entry to `~/.local/share/applications/copilot2apitray.desktop`. The server is configured as usual (config file / environment).
+
 ## Microsoft 365 Copilot mode
 
 > **Credits.** The M365 Copilot wire protocol (the SignalR-over-WebSocket
@@ -341,6 +351,8 @@ cd copilot2api
 npm install
 npm start
 ```
+
+Tray app tests: `uv run python -m unittest test/copilot2apitray_test.py`.
 
 ## License
 

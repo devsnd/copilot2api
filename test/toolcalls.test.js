@@ -147,6 +147,20 @@ describe("ToolCallParser", () => {
     );
   });
 
+  it("drops a stray closing bracket after the arguments", () => {
+    const reply =
+      ' [tool_call]{"name":"bash","arguments":{"command":"bd close av-mol-72yk --reason=\'No changes this round\' 2>&1 | tail -1; bd list --label=coderabbit\n --label=pr-1865 2>&1 | head","timeout":300}]}[/tool_call]';
+    const { text, calls } = run([reply]);
+    assert.equal(text, " ");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].name, "bash");
+    assert.deepEqual(JSON.parse(calls[0].args), {
+      command:
+        "bd close av-mol-72yk --reason='No changes this round' 2>&1 | tail -1; bd list --label=coderabbit\n --label=pr-1865 2>&1 | head",
+      timeout: 300,
+    });
+  });
+
   it("parses blocks tagged with a known tool's name", () => {
     const command =
       'cd /repo && DIR=/tmp/x && mkdir -p $DIR &&\n scripts/alerts.py --severity high critical > DIR/report.txt 2 >DIR/report.err; echo\n' +
@@ -201,6 +215,20 @@ describe("ToolCallParser", () => {
         ],
       );
     }
+  });
+
+  it("parses a JSON body in a block tagged with a known tool's name", () => {
+    const command = String.raw`cd /home/tom/data/autovio-monorepo.worktrees/deps-backend-high-5/backend;
+ P=.venv/lib/python3.12/site-packages/datamodel_code_generator; grep -rln 'class GenerateConfigDict' $P | head -3; grep -rn -E
+ '^\s+(output_datetime_class|use_union_operator|use_standard_collections|enum_field_as_literal|formatters|output_model_type|target_python_versio
+ n|allow_extra_fields|extra_fields)\b' $(grep -rln 'class GenerateConfigDict' $P | head -1) | head -20; grep -n -E '^class
+ (DatetimeClassType|Formatter|DataModelType|PythonVersion|LiteralType)\b' -r $P | head`;
+    const reply = ` <bash>{"command":"${command}","timeout":120}</bash>`;
+    const { text, toolCalls } = parseToolCalls(reply, [{ name: "bash" }]);
+    assert.equal(text, " ");
+    assert.equal(toolCalls.length, 1);
+    assert.equal(toolCalls[0].name, "bash");
+    assert.deepEqual(JSON.parse(toolCalls[0].arguments), { command, timeout: 120 });
   });
 
   it("defaults null arguments to an empty object", () => {

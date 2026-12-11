@@ -207,20 +207,36 @@ function parseLooseJson(text) {
 /**
  * Best-effort fix for JSON that models write by hand: a `"` inside a string
  * that is not followed by `,` `:` `}` `]` or the end is taken as a literal
- * quote and escaped (`fails with "dest.on is not a function". tar`), and raw
- * control characters inside strings (line breaks) are escaped.
+ * quote and escaped (`fails with "dest.on is not a function". tar`), raw
+ * control characters inside strings (line breaks) are escaped, a backslash
+ * that starts no JSON escape (regex `\s`, also `\b` and `\f`, which are
+ * meant as regex rather than backspace and form feed) is kept literally, and
+ * closing brackets that match no open one (`{"timeout":300}]}`) are dropped.
  */
 function repairJson(text) {
   let out = "";
   let inString = false;
+  const open = [];
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (!inString) {
       if (c === '"') inString = true;
+      if (c === "{" || c === "[") open.push(c === "{" ? "}" : "]");
+      if (c === "}" || c === "]") {
+        if (open.at(-1) !== c) continue;
+        open.pop();
+      }
       out += c;
     } else if (c === "\\") {
-      out += c + (text[i + 1] ?? "");
-      i++;
+      const next = text[i + 1] ?? "";
+      if ('"\\/nrt'.includes(next) && next) {
+        out += c + next;
+        i++;
+      } else if (/^u[0-9a-fA-F]{4}/.test(text.slice(i + 1, i + 6))) {
+        out += c;
+      } else {
+        out += "\\\\";
+      }
     } else if (c === '"') {
       const next = text.slice(i + 1).trimStart()[0];
       if (next === undefined || ",:}]".includes(next)) {
@@ -247,10 +263,11 @@ function parseXmlCall(text, tools) {
 
 /**
  * `<bash><parameter name="command">ls</parameter></bash>`: `text` is the body
- * between the tags, which must hold nothing but parameter elements.
+ * between the tags, which must hold nothing but parameter elements, or else a
+ * JSON arguments object (`<bash>{"command":"ls"}</bash>`).
  */
 function parseNamedXmlCall(tool, text) {
-  if (text.replace(PARAM_RE, "").trim()) return null;
+  if (text.replace(PARAM_RE, "").trim()) return parseNamedCall(tool.name, text);
   return { name: tool.name, arguments: parseXmlParams(text, tool) };
 }
 
